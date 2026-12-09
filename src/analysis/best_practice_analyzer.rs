@@ -1329,13 +1329,32 @@ fn parse_phone_numbers_from_html(html: &str, only_non_clickable: bool) -> Vec<St
     // Replace &nbsp; with space
     let html_clean = html_clean.replace("&nbsp;", " ");
 
+    // Match in visible text only: digits inside attribute values (for
+    // example an RFC number at the end of a link URL) are not phone
+    // numbers shown on the page.
+    let text_clean = Html::parse_document(&html_clean)
+        .root_element()
+        .text()
+        .collect::<Vec<_>>()
+        .join(" ");
+
     let phone_regexes: [&Regex; 4] = [&RE_PHONE_COUNTRY, &RE_PHONE_NO_SPACE, &RE_PHONE_US, &RE_PHONE_DASH];
     for re in &phone_regexes {
-        for m in re.find_iter(&html_clean) {
+        for m in re.find_iter(&text_clean) {
             let phone = m.as_str().trim().to_string();
             if !phones.contains(&phone) {
                 phones.push(phone);
             }
+        }
+    }
+
+    // A clickable number may appear only in a tel: href (link text such
+    // as "Call us"), so collect those explicitly.
+    static RE_TEL_HREF: Lazy<Regex> = Lazy::new(|| Regex::new(r#"(?i)href=["']tel:([^"']+)["']"#).unwrap());
+    for cap in RE_TEL_HREF.captures_iter(html) {
+        let phone = cap[1].trim().to_string();
+        if !phones.contains(&phone) {
+            phones.push(phone);
         }
     }
 
@@ -1357,7 +1376,7 @@ fn parse_phone_numbers_from_html(html: &str, only_non_clickable: bool) -> Vec<St
             // Check unwanted pattern: phone number is part of a larger alphanumeric string
             let unwanted_pattern = format!(r"(?i)[0-9a-z._-]{}[0-9a-z._-]", escaped);
             let is_unwanted = Regex::new(&unwanted_pattern)
-                .map(|re| re.is_match(html))
+                .map(|re| re.is_match(&text_clean))
                 .unwrap_or(false);
 
             !in_tel1 && !in_tel2 && !is_unwanted
@@ -1395,5 +1414,25 @@ mod tests {
         assert!(!is_brotli_encoded(Some("gzip")));
         assert!(!is_brotli_encoded(Some("")));
         assert!(!is_brotli_encoded(None));
+    }
+
+    #[test]
+    fn phone_numbers_ignore_digits_inside_link_urls() {
+        let html = r#"<a href="https://www.dmarctrust.com/blog/dmarcbis-rfc-9989-9990-9991">DMARCTrust, DMARCbis</a>"#;
+        assert!(parse_phone_numbers_from_html(html, false).is_empty());
+        assert!(parse_phone_numbers_from_html(html, true).is_empty());
+    }
+
+    #[test]
+    fn phone_numbers_in_visible_text_are_still_found() {
+        let html = "<p>Call us on 123-456-7890 today.</p>";
+        assert_eq!(parse_phone_numbers_from_html(html, true), vec!["123-456-7890"]);
+    }
+
+    #[test]
+    fn phone_number_only_in_tel_href_is_clickable() {
+        let html = r#"<a href="tel:+420123456789">Call us</a>"#;
+        assert_eq!(parse_phone_numbers_from_html(html, false), vec!["+420123456789"]);
+        assert!(parse_phone_numbers_from_html(html, true).is_empty());
     }
 }
